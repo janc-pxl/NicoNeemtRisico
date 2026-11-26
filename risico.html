@@ -299,6 +299,9 @@ footer .f-inner a:hover { color: var(--gold); }
   padding: 10px 10px 12px; max-width: 860px; margin: 1.25rem auto 0;
   box-shadow: 0 10px 30px rgba(0,0,0,.18); outline: none;
 }
+.frog-quota { max-width: 860px; margin: .45rem auto 0; font-size: .8rem; color: var(--muted); text-align: right; }
+.frog-quota.low { color: var(--gold-dark); font-weight: 700; }
+.frog-quota.out { color: var(--c-neg-ink); font-weight: 700; }
 .frog-game:focus-visible { box-shadow: 0 0 0 4px rgba(174,154,100,.45), 0 10px 30px rgba(0,0,0,.18); }
 .frog-hud {
   display: flex; justify-content: space-between; align-items: center; gap: .6rem 1rem; flex-wrap: wrap;
@@ -2995,6 +2998,29 @@ var FROG_KEYS = {
 };
 var FROG_PAD = { up: [0, -1], down: [0, 1], left: [-1, 0], right: [1, 0] };
 var FROG_GAMES = [];
+// Speeltijd: elk spel mag per dag maximaal PLAY_LIMITS[id] seconden gespeeld worden (de user vond dat studenten
+// verslaafd raakten en het spel de boodschap overschaduwde). Eigen sleutel, los van Progress, zodat
+// "Wis mijn voortgang" de teller niet terugzet. Zonder localStorage telt het enkel tot de pagina herlaadt.
+var PLAY_LIMITS = { frog: 420, sb: 300 }; // Deel 1 (vier levels) 7 minuten, de zandbak 5
+var PlayTime = {
+  KEY: 'nico-risico-speeltijd-v1', mem: {},
+  day: function() { var d = new Date(); return d.getFullYear() + '-' + (d.getMonth() + 1) + '-' + d.getDate(); },
+  read: function() {
+    var d = null;
+    try { d = JSON.parse(localStorage.getItem(this.KEY) || 'null'); } catch (e) { d = this.mem; }
+    if (!d || typeof d !== 'object' || d.day !== this.day()) d = { day: this.day() };
+    return d;
+  },
+  used: function(id) { var v = +this.read()[id]; return isFinite(v) && v > 0 ? v : 0; },
+  limit: function(id) { return PLAY_LIMITS[id] || 300; },
+  left: function(id) { return Math.max(0, this.limit(id) - this.used(id)); },
+  add: function(id, sec) {
+    if (!(sec > 0)) return;
+    var d = this.read(); d[id] = (+d[id] || 0) + sec; this.mem = d;
+    try { localStorage.setItem(this.KEY, JSON.stringify(d)); } catch (e) {}
+  }
+};
+function playClock(s) { s = Math.ceil(s); return Math.floor(s / 60) + ':' + (s % 60 < 10 ? '0' : '') + (s % 60); }
 // Botsvak van Nico binnen de tegel van 32 px (de fiets met handen is ongeveer 22 px breed)
 var FROG_HIT_L = 5, FROG_HIT_R = 27;
 
@@ -3053,9 +3079,42 @@ function FrogGame(root, opts) {
     g.visible = entries[0].isIntersecting;
     g.kick();
   }).observe(root);
+  if (g.opts.quota) {
+    g.qPend = 0; g.qSave = 0; g.qWarned = false;
+    g.quotaEl = document.createElement('p');
+    g.quotaEl.className = 'frog-quota';
+    root.insertAdjacentElement('afterend', g.quotaEl);
+    g.renderQuota();
+  }
   FROG_GAMES.push(g);
 }
 
+// Speeltijd: g.qPend telt de seconden sinds de laatste keer opslaan.
+FrogGame.prototype.quotaLeft = function() { return this.opts.quota ? PlayTime.left(this.opts.quota) - (this.qPend || 0) : Infinity; };
+FrogGame.prototype.flushQuota = function() {
+  if (!this.opts.quota || !this.qPend) return;
+  PlayTime.add(this.opts.quota, this.qPend); this.qPend = 0;
+};
+FrogGame.prototype.renderQuota = function() {
+  var g = this, el = g.quotaEl;
+  if (!el) return;
+  var left = Math.max(0, g.quotaLeft()), txt = 'Speeltijd vandaag: nog ' + playClock(left) + ' van de ' + (PlayTime.limit(g.opts.quota) / 60) + ' minuten.';
+  if (left <= 0) txt = 'Je speeltijd voor vandaag is op. Morgen kan je weer ' + (PlayTime.limit(g.opts.quota) / 60) + ' minuten spelen.';
+  if (el.textContent !== txt) el.textContent = txt;
+  el.classList.toggle('low', left > 0 && left <= 60);
+  el.classList.toggle('out', left <= 0);
+};
+FrogGame.prototype.timeUp = function() {
+  var g = this;
+  g.flushQuota();
+  g.state = 'limit';
+  g.hop = null; g.queue = null; g.crash = null;
+  g.root.classList.remove('playing');
+  FrogAudio.stopMusic(g);
+  g.showOverlay('limit');
+  g.renderQuota();
+  g.announce('Je speeltijd voor vandaag is op. ' + (g.opts.limitText || ''));
+};
 FrogGame.prototype.isActive = function() {
   var s = this.state;
   return s === 'play' || s === 'hit' || s === 'cross' || s === 'tunnel';
@@ -3074,9 +3133,11 @@ FrogGame.prototype.setLevel = function(cfg) {
   g.lanes = cfg.rows.map(function(spec, i) { return frogLaneInit(spec, i, g.rng); });
   for (var t = 0; t < 16; t += 1 / 30) g.lanes.forEach(function(L) { if (!L.spec.train) frogLaneUpdate(L, 1 / 30); });
   g.resetStats();
-  g.state = 'ready';
+  g.flushQuota();
+  g.state = g.quotaLeft() <= 0 ? 'limit' : 'ready';
   g.root.classList.remove('playing');
-  g.showOverlay('ready');
+  g.showOverlay(g.state);
+  g.renderQuota();
   g.updateHud();
   g.render();
 };
@@ -3093,6 +3154,7 @@ FrogGame.prototype.resetNico = function() {
 };
 FrogGame.prototype.start = function() {
   var g = this;
+  if (g.quotaLeft() <= 0) { g.timeUp(); return; }
   g.resetStats();
   // de eerste trein komt nooit meteen
   g.lanes.forEach(function(L) { if (L.spec.train) { L.veh = []; L.phase = 'idle'; L.warn = false; L.timer = frogRand(g.rng, L.spec.first || [2.5, 5]); } });
@@ -3174,6 +3236,7 @@ FrogGame.prototype.stateDone = function() {
 };
 FrogGame.prototype.finish = function(win) {
   var g = this;
+  g.flushQuota(); g.renderQuota();
   g.state = win ? 'done' : 'over';
   g.root.classList.remove('playing');
   FrogAudio.stopMusic(g);
@@ -3206,6 +3269,17 @@ FrogGame.prototype.update = function(dt) {
   }
   var active = g.state === 'play' || g.state === 'hit' || g.state === 'cross' || g.state === 'tunnel';
   if (active) g.elapsed += dt;
+  if (active && g.opts.quota) {
+    g.qPend += dt; g.qSave += dt;
+    var qLeft = g.quotaLeft();
+    if (qLeft <= 0) { g.timeUp(); return; }
+    if (!g.qWarned && qLeft <= 60) {
+      g.qWarned = true;
+      g.toast('NOG 1 MINUUT', 'SPEELTIJD VANDAAG', '');
+      g.announce('Nog 1 minuut speeltijd voor vandaag.');
+    }
+    if (g.qSave >= 5) { g.qSave = 0; g.flushQuota(); }
+  }
   if (g.duo) {
     var d = g.duo;
     d.t += dt;
@@ -3230,7 +3304,7 @@ FrogGame.prototype.update = function(dt) {
   }
   if (active) {
     var sec = Math.floor(g.elapsed);
-    if (sec !== g.lastSec) { g.lastSec = sec; g.hud.time.textContent = frogClock(g.elapsed); }
+    if (sec !== g.lastSec) { g.lastSec = sec; g.hud.time.textContent = frogClock(g.elapsed); g.renderQuota(); }
   }
 };
 
@@ -3278,7 +3352,7 @@ FrogGame.prototype.render = function() {
 
 FrogGame.prototype.kick = function() {
   var g = this;
-  if (!g.visible || document.hidden) FrogAudio.stopMusic(g);
+  if (!g.visible || document.hidden) { FrogAudio.stopMusic(g); g.flushQuota(); }
   else if (g.cfg && g.isActive()) FrogAudio.startMusic(g, g.cfg.tempo, g.cfg.song);
   if (g.raf || !g.visible || document.hidden || !g.cfg) return;
   var last = performance.now();
@@ -3293,6 +3367,7 @@ FrogGame.prototype.kick = function() {
   g.raf = requestAnimationFrame(step);
 };
 document.addEventListener('visibilitychange', function() { FROG_GAMES.forEach(function(g) { g.kick(); }); });
+window.addEventListener('pagehide', function() { FROG_GAMES.forEach(function(g) { g.flushQuota(); }); });
 
 FrogGame.prototype.updateHud = function(lost) {
   var g = this, c = g.cfg, h = '';
@@ -3317,8 +3392,15 @@ FrogGame.prototype.toast = function(title, sub, kind) {
 FrogGame.prototype.announce = function(msg) { if (this.opts.live) this.opts.live.textContent = msg; };
 FrogGame.prototype.showOverlay = function(kind) {
   var g = this, c = g.cfg, h = '';
-  g.overlay.classList.toggle('compact', kind === 'ready' && !!g.opts.compact);
-  if (kind === 'ready' && g.opts.compact) {
+  g.overlay.classList.toggle('compact', (kind === 'ready' || kind === 'limit') && !!g.opts.compact);
+  if (kind === 'limit') {
+    h = g.opts.compact
+      ? '<div class="frog-ov-kicker">SPEELTIJD OP VOOR VANDAAG</div><p>' + (g.opts.limitText || '') + '</p>'
+      : '<div class="frog-ov-kicker">' + c.kicker + '</div><div class="frog-ov-title">SPEELTIJD OP</div>' +
+        '<p>Je hebt vandaag ' + (PlayTime.limit(g.opts.quota) / 60) + ' minuten gespeeld, het maximum per dag. Morgen kan je weer spelen.</p>' +
+        (g.opts.limitText ? '<p>' + g.opts.limitText + '</p>' : '') +
+        (g.opts.limitAction ? '<div class="frog-ov-btns">' + g.opts.limitAction() + '</div>' : '');
+  } else if (kind === 'ready' && g.opts.compact) {
     h = '<div class="frog-ov-kicker">' + c.kicker + ': ' + c.title + '</div>' +
       '<div class="frog-ov-btns"><button type="button" class="frog-btn" data-act="start">SPEEL DIT LEVEL</button></div>';
   } else if (kind === 'ready') {
@@ -3335,12 +3417,13 @@ FrogGame.prototype.showOverlay = function(kind) {
       '<div class="frog-ov-btns">' + (g.opts.analysis ? '<button type="button" class="frog-btn" data-act="analysis">NAAR DE ANALYSE</button>' : '') +
       '<button type="button" class="frog-btn' + (g.opts.analysis ? ' ghost' : '') + '" data-act="retry">OPNIEUW</button></div>';
   }
-  if (kind !== 'ready') h = '<canvas class="frog-duo" width="' + FW + '" height="' + FH + '" aria-hidden="true"></canvas>' + h;
+  var end = kind === 'done' || kind === 'over';
+  if (end) h = '<canvas class="frog-duo" width="' + FW + '" height="' + FH + '" aria-hidden="true"></canvas>' + h;
   g.overlay.innerHTML = h;
   g.overlay.classList.remove('hidden');
-  g.overlay.classList.toggle('end', kind !== 'ready');
+  g.overlay.classList.toggle('end', end);
   g.duo = null;
-  if (kind !== 'ready') {
+  if (end) {
     var dc = g.overlay.querySelector('.frog-duo');
     g.duo = { ctx: dc.getContext('2d'), win: kind === 'done', t: 0, fx: [], thud: 0 };
     duoRender(g.duo.ctx, g.duo.win, 0, g.duo.fx, 0);
@@ -3450,6 +3533,12 @@ var frogState = { level: 0, results: [null, null, null, null], est: FROG_LEVELS.
 var frogMain = new FrogGame(document.getElementById('frog-main'), {
   live: document.getElementById('frog-live'),
   analysis: true,
+  quota: 'frog',
+  limitText: 'De analyse kan je wel afwerken met de resultaten van een voorbeeldspeler.',
+  limitAction: function() {
+    return frogState.results[frogState.level] ? '<button type="button" class="frog-btn" data-act="analysis">NAAR DE ANALYSE</button>'
+      : '<button type="button" class="frog-btn" data-act="sample">TOON VOORBEELDSPELER</button>';
+  },
   onEnd: function(res) {
     frogState.results[frogState.level] = res;
     frogRenderAnalysis();
@@ -3459,6 +3548,7 @@ var frogMain = new FrogGame(document.getElementById('frog-main'), {
   },
   onAction: function(act) {
     if (act === 'analysis') document.getElementById('frog-analysis').scrollIntoView({ behavior: 'smooth', block: 'start' });
+    else if (act === 'sample') { frogSample(); frogMain.showOverlay('limit'); document.getElementById('frog-analysis').scrollIntoView({ behavior: 'smooth', block: 'start' }); }
   }
 });
 
@@ -3693,7 +3783,8 @@ function frogSimulate(cfg, n, seed) {
   return out;
 }
 
-var sbGame = new FrogGame(document.getElementById('frog-sb'), { live: document.getElementById('frog-live'), compact: true, onEnd: sbReflect });
+var sbGame = new FrogGame(document.getElementById('frog-sb'), { live: document.getElementById('frog-live'), compact: true, onEnd: sbReflect,
+  quota: 'sb', limitText: 'Je ziet de weg nog veranderen met de schuifjes, en de simulatie hieronder werkt nog.' });
 
 // Na een gespeeld level: de vraag van de slide ("Heeft dit impact op de keuze die je maakt?"), passend bij het gevolg
 function sbReflect(res) {
